@@ -1,4 +1,5 @@
 name: XSMA-Renew
+
 on:
   workflow_dispatch:
 
@@ -10,6 +11,7 @@ jobs:
   renew:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+
     steps:
       - name: 📥 拉取私库脚本
         uses: actions/checkout@v4
@@ -31,16 +33,115 @@ jobs:
         if: ${{ env.GOST_PROXY != '' }}
         env:
           GOST_PROXY: ${{ secrets.GOST_PROXY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(curl -s https://api.github.com/repos/ginuerzh/gost/releases/latest | grep '"tag_name"' | cut -d'"' -f4 | tr -d 'v')
+          set -e
+
+          VERSION=""
+
+          for attempt in 1 2 3; do
+            echo "🔍 获取 GOST 最新版本（第 ${attempt}/3 次）..."
+
+            VERSION="$(
+              curl -fsSL \
+                --connect-timeout 15 \
+                --max-time 30 \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/ginuerzh/gost/releases/latest" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))'
+            )" || VERSION=""
+
+            if [ -n "$VERSION" ]; then
+              echo "✅ 成功获取 GOST 版本"
+              break
+            fi
+
+            if [ "$attempt" -lt 3 ]; then
+              echo "⚠️ 获取 GOST 版本失败，5 秒后重试..."
+              sleep 5
+            fi
+          done
+
+          if [ -z "$VERSION" ]; then
+            echo "❌ 获取 GOST 版本连续 3 次失败，退出"
+            exit 1
+          fi
+
           echo "📦 GOST 版本: $VERSION"
-          wget -q "https://github.com/ginuerzh/gost/releases/download/v${VERSION}/gost_${VERSION}_linux_amd64.tar.gz"
-          tar -xzf "gost_${VERSION}_linux_amd64.tar.gz"
+
+          GOST_ARCHIVE="gost_${VERSION}_linux_amd64.tar.gz"
+          GOST_URL="https://github.com/ginuerzh/gost/releases/download/v${VERSION}/${GOST_ARCHIVE}"
+          DOWNLOAD_OK="false"
+
+          for attempt in 1 2 3; do
+            echo "📥 下载 GOST（第 ${attempt}/3 次）..."
+
+            rm -f "$GOST_ARCHIVE"
+
+            if curl -fL \
+              --connect-timeout 15 \
+              --max-time 120 \
+              "$GOST_URL" \
+              -o "$GOST_ARCHIVE"
+            then
+              DOWNLOAD_OK="true"
+              echo "✅ GOST 下载成功"
+              break
+            fi
+
+            if [ "$attempt" -lt 3 ]; then
+              echo "⚠️ GOST 下载失败，5 秒后重试..."
+              sleep 5
+            fi
+          done
+
+          if [ "$DOWNLOAD_OK" != "true" ]; then
+            echo "❌ GOST 连续 3 次下载失败，退出"
+            exit 1
+          fi
+
+          tar -xzf "$GOST_ARCHIVE"
           chmod +x gost
-          nohup ./gost -L http://:8080 -F "$GOST_PROXY" > gost.log 2>&1 &
+
+          echo "📦 已安装的 GOST 版本:"
+          ./gost -V
+
+          nohup ./gost \
+            -L http://:8080 \
+            -F "$GOST_PROXY" \
+            > gost.log 2>&1 &
+
           sleep 3
+
           echo "✅ GOST 已启动，测试连通性..."
-          curl -s -x http://127.0.0.1:8080 https://api.ipify.org | sed -E 's/\.[0-9]+\.[0-9]+$/.**.**/' && echo
+
+          if IP="$(
+            curl -fsS \
+              --connect-timeout 10 \
+              --max-time 15 \
+              -x http://127.0.0.1:8080 \
+              "https://api.ipify.org"
+          )"
+          then
+            echo "$IP" \
+              | sed -E 's/([0-9]+\.[0-9]+\.)[0-9]+\.[0-9]+/\1**.**/g'
+            echo
+            echo "✅ GOST 连通性测试成功"
+          else
+            echo
+            echo "❌ GOST 连通性测试失败"
+
+            if [ -f gost.log ]; then
+              echo "---------- GOST 日志 ----------"
+              cat gost.log
+              echo "-------------------------------"
+            fi
+
+            pkill -f "gost -L" || true
+            exit 1
+          fi
 
       - name: 🔧 执行续期
         env:
@@ -55,19 +156,31 @@ jobs:
         run: |
           pkill -f "gost -L" || true
           pkill -f python || true
-          rm -f gost gost_*.tar.gz gost.log xserver_game_renew.py
+          rm -f gost gost_*.tar.gz gost.log xserver_game_renew.py || true
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          runs=$(gh run list --repo ${{ github.repository }} --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
+          runs="$(
+            gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow="${{ github.workflow }}" \
+              --limit=100 \
+              --json databaseId \
+              --jq '.[].databaseId'
+          )"
+
           count=0
+
           for run_id in $runs; do
             count=$((count + 1))
-            if [ $count -gt 1 ]; then
+
+            if [ "$count" -gt 1 ]; then
               echo "删除运行记录: $run_id"
-              gh run delete $run_id --repo ${{ github.repository }} || true
+              gh run delete "$run_id" \
+                --repo "${{ github.repository }}" \
+                || true
             fi
           done
